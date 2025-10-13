@@ -8,6 +8,11 @@
 (define-constant ERR_SUBSCRIPTION_EXPIRED (err u105))
 (define-constant ERR_ALREADY_CANCELLED (err u106))
 
+(define-constant ERR_PROMO_NOT_FOUND (err u107))
+(define-constant ERR_PROMO_EXPIRED (err u108))
+(define-constant ERR_PROMO_LIMIT_REACHED (err u109))
+(define-constant ERR_INVALID_DISCOUNT (err u110))
+
 (define-map subscription-plans
   { plan-id: uint }
   {
@@ -299,4 +304,117 @@
         u0)
     }
   )
+)
+
+(define-map promotional-codes
+  { promo-code: (string-ascii 32) }
+  {
+    provider: principal,
+    discount-percentage: uint,
+    discount-fixed: uint,
+    valid-until-block: uint,
+    max-redemptions: uint,
+    current-redemptions: uint,
+    active: bool,
+    plan-id: uint
+  }
+)
+
+(define-map trial-periods
+  { plan-id: uint }
+  {
+    trial-blocks: uint,
+    trial-active: bool
+  }
+)
+
+(define-public (create-promo-code (promo-code (string-ascii 32)) (plan-id uint) (discount-percentage uint) (discount-fixed uint) (valid-blocks uint) (max-redemptions uint))
+  (let
+    (
+      (plan (unwrap! (map-get? subscription-plans { plan-id: plan-id }) ERR_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get provider plan)) ERR_UNAUTHORIZED)
+    (asserts! (or (and (> discount-percentage u0) (<= discount-percentage u100)) (> discount-fixed u0)) ERR_INVALID_DISCOUNT)
+    (map-set promotional-codes
+      { promo-code: promo-code }
+      {
+        provider: tx-sender,
+        discount-percentage: discount-percentage,
+        discount-fixed: discount-fixed,
+        valid-until-block: (+ stacks-block-height valid-blocks),
+        max-redemptions: max-redemptions,
+        current-redemptions: u0,
+        active: true,
+        plan-id: plan-id
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (set-trial-period (plan-id uint) (trial-blocks uint))
+  (let
+    (
+      (plan (unwrap! (map-get? subscription-plans { plan-id: plan-id }) ERR_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get provider plan)) ERR_UNAUTHORIZED)
+    (map-set trial-periods
+      { plan-id: plan-id }
+      { trial-blocks: trial-blocks, trial-active: true }
+    )
+    (ok true)
+  )
+)
+
+(define-public (subscribe-with-promo (plan-id uint) (promo-code (string-ascii 32)) (auto-renew bool))
+  (let
+    (
+      (plan (unwrap! (map-get? subscription-plans { plan-id: plan-id }) ERR_NOT_FOUND))
+      (promo (unwrap! (map-get? promotional-codes { promo-code: promo-code }) ERR_PROMO_NOT_FOUND))
+      (current-block stacks-block-height)
+      (trial (map-get? trial-periods { plan-id: plan-id }))
+      (base-price (get price plan))
+      (discounted-price (if (> (get discount-percentage promo) u0)
+        (- base-price (/ (* base-price (get discount-percentage promo)) u100))
+        (if (>= base-price (get discount-fixed promo)) (- base-price (get discount-fixed promo)) u0)))
+      (final-price (if (and (is-some trial) (get trial-active (unwrap-panic trial)))
+        u0
+        discounted-price))
+    )
+    (asserts! (get active plan) ERR_NOT_FOUND)
+    (asserts! (is-eq (get plan-id promo) plan-id) ERR_NOT_FOUND)
+    (asserts! (get active promo) ERR_PROMO_NOT_FOUND)
+    (asserts! (< current-block (get valid-until-block promo)) ERR_PROMO_EXPIRED)
+    (asserts! (< (get current-redemptions promo) (get max-redemptions promo)) ERR_PROMO_LIMIT_REACHED)
+    (asserts! (is-none (map-get? user-subscriptions { subscriber: tx-sender, plan-id: plan-id })) ERR_ALREADY_EXISTS)
+    (if (> final-price u0)
+      (try! (stx-transfer? final-price tx-sender (get provider plan)))
+      true
+    )
+    (map-set user-subscriptions
+      { subscriber: tx-sender, plan-id: plan-id }
+      {
+        start-block: current-block,
+        last-payment: current-block,
+        next-payment: (+ current-block (if (and (is-some trial) (get trial-active (unwrap-panic trial)))
+          (get trial-blocks (unwrap-panic trial))
+          (get duration plan))),
+        active: true,
+        auto-renew: auto-renew
+      }
+    )
+    (map-set promotional-codes
+      { promo-code: promo-code }
+      (merge promo { current-redemptions: (+ (get current-redemptions promo) u1) })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-promo-code (promo-code (string-ascii 32)))
+  (map-get? promotional-codes { promo-code: promo-code })
+)
+
+(define-read-only (get-trial-info (plan-id uint))
+  (map-get? trial-periods { plan-id: plan-id })
 )
