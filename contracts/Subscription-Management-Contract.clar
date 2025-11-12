@@ -418,3 +418,132 @@
 (define-read-only (get-trial-info (plan-id uint))
   (map-get? trial-periods { plan-id: plan-id })
 )
+
+
+(define-constant ERR_GIFT_ALREADY_CLAIMED (err u111))
+
+(define-map gifted-subscriptions
+  { gift-id: uint }
+  {
+    gifter: principal,
+    recipient: principal,
+    plan-id: uint,
+    gifted-at-block: uint,
+    claimed: bool,
+    revoked: bool
+  }
+)
+
+(define-map gifter-stats
+  { gifter: principal }
+  {
+    total-gifts-sent: uint,
+    total-gifts-claimed: uint,
+    total-amount-gifted: uint
+  }
+)
+
+(define-data-var next-gift-id uint u1)
+
+(define-public (gift-subscription (recipient principal) (plan-id uint))
+  (let
+    (
+      (plan (unwrap! (map-get? subscription-plans { plan-id: plan-id }) ERR_NOT_FOUND))
+      (gift-id (var-get next-gift-id))
+      (current-stats (default-to { total-gifts-sent: u0, total-gifts-claimed: u0, total-amount-gifted: u0 }
+        (map-get? gifter-stats { gifter: tx-sender })))
+    )
+    (asserts! (get active plan) ERR_NOT_FOUND)
+    (asserts! (not (is-eq tx-sender recipient)) ERR_UNAUTHORIZED)
+    (try! (stx-transfer? (get price plan) tx-sender (as-contract tx-sender)))
+    (map-set gifted-subscriptions
+      { gift-id: gift-id }
+      {
+        gifter: tx-sender,
+        recipient: recipient,
+        plan-id: plan-id,
+        gifted-at-block: stacks-block-height,
+        claimed: false,
+        revoked: false
+      }
+    )
+    (map-set gifter-stats
+      { gifter: tx-sender }
+      {
+        total-gifts-sent: (+ (get total-gifts-sent current-stats) u1),
+        total-gifts-claimed: (get total-gifts-claimed current-stats),
+        total-amount-gifted: (+ (get total-amount-gifted current-stats) (get price plan))
+      }
+    )
+    (var-set next-gift-id (+ gift-id u1))
+    (ok gift-id)
+  )
+)
+
+(define-public (claim-gifted-subscription (gift-id uint))
+  (let
+    (
+      (gift (unwrap! (map-get? gifted-subscriptions { gift-id: gift-id }) ERR_NOT_FOUND))
+      (plan (unwrap! (map-get? subscription-plans { plan-id: (get plan-id gift) }) ERR_NOT_FOUND))
+      (gifter-data (unwrap! (map-get? gifter-stats { gifter: (get gifter gift) }) ERR_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get recipient gift)) ERR_UNAUTHORIZED)
+    (asserts! (not (get claimed gift)) ERR_GIFT_ALREADY_CLAIMED)
+    (asserts! (not (get revoked gift)) ERR_NOT_FOUND)
+    (asserts! (is-none (map-get? user-subscriptions { subscriber: tx-sender, plan-id: (get plan-id gift) })) ERR_ALREADY_EXISTS)
+    (try! (as-contract (stx-transfer? (get price plan) tx-sender (get provider plan))))
+    (map-set user-subscriptions
+      { subscriber: tx-sender, plan-id: (get plan-id gift) }
+      {
+        start-block: stacks-block-height,
+        last-payment: stacks-block-height,
+        next-payment: (+ stacks-block-height (get duration plan)),
+        active: true,
+        auto-renew: false
+      }
+    )
+    (map-set gifted-subscriptions
+      { gift-id: gift-id }
+      (merge gift { claimed: true })
+    )
+    (map-set gifter-stats
+      { gifter: (get gifter gift) }
+      (merge gifter-data { total-gifts-claimed: (+ (get total-gifts-claimed gifter-data) u1) })
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-gift (gift-id uint))
+  (let
+    (
+      (gift (unwrap! (map-get? gifted-subscriptions { gift-id: gift-id }) ERR_NOT_FOUND))
+      (plan (unwrap! (map-get? subscription-plans { plan-id: (get plan-id gift) }) ERR_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get gifter gift)) ERR_UNAUTHORIZED)
+    (asserts! (not (get claimed gift)) ERR_GIFT_ALREADY_CLAIMED)
+    (asserts! (not (get revoked gift)) ERR_ALREADY_CANCELLED)
+    (try! (as-contract (stx-transfer? (get price plan) tx-sender (get gifter gift))))
+    (map-set gifted-subscriptions
+      { gift-id: gift-id }
+      (merge gift { revoked: true })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-gift-details (gift-id uint))
+  (map-get? gifted-subscriptions { gift-id: gift-id })
+)
+
+(define-read-only (get-gifter-statistics (gifter principal))
+  (default-to { total-gifts-sent: u0, total-gifts-claimed: u0, total-amount-gifted: u0 }
+    (map-get? gifter-stats { gifter: gifter }))
+)
+
+(define-read-only (has-pending-gift (recipient principal) (gift-id uint))
+  (match (map-get? gifted-subscriptions { gift-id: gift-id })
+    gift (and (is-eq (get recipient gift) recipient) (not (get claimed gift)) (not (get revoked gift)))
+    false
+  )
+)
